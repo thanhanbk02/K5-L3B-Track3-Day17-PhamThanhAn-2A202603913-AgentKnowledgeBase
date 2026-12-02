@@ -61,10 +61,23 @@ class BM25:
 
         score(D, Q) = sum over q in Q of  idf(q) * tf(q,D) * (k1 + 1)
                                          / (tf(q,D) + k1 * (1 - b + b * |D| / avgdl))
-        Tokens missing from the vocabulary contribute 0.
+        Repeated query tokens count once; tokens missing from the vocabulary contribute 0.
         """
-        # Part 2 — TODO: implement the BM25 formula above
-        raise NotImplementedError("TODO(Part 2): implement the BM25 formula above")
+        out = [0.0] * len(self.docs)
+        if not self.avgdl:
+            return out
+
+        for term in set(query):
+            idf = self.idf.get(term)
+            if idf is None:
+                continue
+            for i, tf in enumerate(self.tf):
+                frequency = tf.get(term, 0)
+                if not frequency:
+                    continue
+                norm = self.k1 * (1 - self.b + self.b * self.len[i] / self.avgdl)
+                out[i] += idf * frequency * (self.k1 + 1) / (frequency + norm)
+        return out
 
     def top(self, query: list[str], k: int) -> list[tuple[int, float]]:
         s = self.scores(query)
