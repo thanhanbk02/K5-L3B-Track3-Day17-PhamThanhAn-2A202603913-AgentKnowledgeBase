@@ -17,7 +17,7 @@ import re
 from .crawl import load_pages
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
-_FENCE = re.compile(r"^```")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]:
@@ -42,11 +42,79 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         "Combos > Arrangements > Lens". The H1 is the page title, do not repeat it.
       * Skip sections whose body (without the breadcrumb) is empty.
       * If a section is longer than `max_chars`, split it on blank lines into pieces of at
-        most ~max_chars, each piece keeping the same breadcrumb.
+        most ~max_chars, each piece keeping the same breadcrumb. Only blank lines outside
+        code fences are split points; an indivisible paragraph or code block may exceed
+        the body budget (the breadcrumb is not counted).
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
+    out: list[dict] = []
+    path: list[tuple[int, str]] = []
+    block_lines: list[str] = []
+    piece_blocks: list[str] = []
+    piece_chars = 0
+    fence = ""
+
+    def emit_chunk() -> None:
+        nonlocal piece_chars
+        if not piece_blocks:
+            return
+        breadcrumb = " > ".join([page["title"]] + [name for _, name in path])
+        body = "\n\n".join(piece_blocks)
+        out.append(_chunk(page, len(out), breadcrumb, breadcrumb + "\n\n" + body))
+        piece_blocks.clear()
+        piece_chars = 0
+
+    def flush_block() -> None:
+        nonlocal piece_chars
+        block = "".join(block_lines).strip("\r\n")
+        block_lines.clear()
+        if not block.strip():
+            return
+        added_chars = len(block) + (2 if piece_blocks else 0)
+        if piece_blocks and piece_chars + added_chars > max_chars:
+            emit_chunk()
+        piece_chars += len(block) + (2 if piece_blocks else 0)
+        piece_blocks.append(block)
+
+    for line in page["markdown"].splitlines(keepends=True):
+        marker = _FENCE.match(line)
+        if marker:
+            delimiter, suffix = marker.groups()
+            if not fence:
+                # Backtick fence info strings cannot themselves contain backticks.
+                if delimiter[0] != "`" or "`" not in suffix:
+                    fence = delimiter
+            elif (delimiter[0] == fence[0] and len(delimiter) >= len(fence)
+                  and not suffix.strip()):
+                fence = ""
+            block_lines.append(line)
+            continue
+        if fence:
+            block_lines.append(line)
+            continue
+
+        heading = _HEADING.match(line.rstrip("\r\n"))
+        if heading:
+            # Finish the old section before changing its breadcrumb.
+            flush_block()
+            emit_chunk()
+            level = len(heading.group(1))
+            while path and path[-1][0] >= level:
+                path.pop()
+            if level > 1:
+                path.append((level, heading.group(2).strip()))
+        elif not line.strip():
+            # A fenced block stays in block_lines even when it contains blank lines.
+            flush_block()
+        else:
+            block_lines.append(line)
+
+    flush_block()
+    emit_chunk()
+    return out
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
