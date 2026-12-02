@@ -89,9 +89,15 @@ def rrf(rankings: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
     """Reciprocal Rank Fusion of several ranked id lists (best first).
 
     Returns [(id, fused_score)] sorted by score, highest first. Rank starts at 1.
+    Ties keep the order in which ids first appeared across the input lists.
     """
-    # Part 2 — TODO: sum 1/(k+rank) over the lists
-    raise NotImplementedError("TODO(Part 2): sum 1/(k+rank) over the lists")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    fused: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, document in enumerate(ranking, start=1):
+            fused[document] = fused.get(document, 0.0) + 1 / (k + rank)
+    return sorted(fused.items(), key=lambda item: -item[1])
 
 
 # ------------------------------------------------------------------ embeddings (optional)
