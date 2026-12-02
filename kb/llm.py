@@ -178,6 +178,19 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     base_url = os.getenv("OPENAI_BASE_URL") or None
     endpoint = urllib.parse.urlparse(base_url or "")
     local_ollama = endpoint.hostname in {"localhost", "127.0.0.1", "::1"} and endpoint.port == 11434
+    # The OpenAI-compatible route ignores num_ctx and keeps Ollama's 4096 default, which
+    # truncates page notes and agent evidence. The native route accepts the window explicitly.
+    if local_ollama and mode == "chat_completions":
+        root = f"{endpoint.scheme}://{endpoint.hostname}:{endpoint.port}"
+        payload = {"model": model, "stream": False,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                   "options": {"num_ctx": 16384, "num_predict": max_tokens}}
+        req = urllib.request.Request(root + "/api/chat", data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read().decode())
+        text = ((data.get("message") or {}).get("content")) or ""
+        return text, int(data.get("prompt_eval_count") or 0), int(data.get("eval_count") or 0)
     # Never send a saved cloud key to local Ollama: it only needs a placeholder.
     # chat() already handles retries; do not multiply them inside the SDK.
     client = OpenAI(base_url=base_url, api_key="ollama" if local_ollama else None,
