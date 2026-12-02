@@ -6,7 +6,7 @@ client, same model, same max_tokens. Only the *context* changes.
 Providers (LLM_PROVIDER in .env):
   anthropic  - Anthropic Messages API (ANTHROPIC_API_KEY, optional ANTHROPIC_BASE_URL)
   bedrock    - AWS Bedrock Converse (AWS_BEARER_TOKEN_BEDROCK or normal AWS creds, AWS_REGION)
-  openai     - any OpenAI-compatible endpoint (OPENAI_API_KEY, optional OPENAI_BASE_URL)
+  openai     - OpenAI-compatible Chat Completions or Responses (OPENAI_API_MODE)
   claude-cli - local `claude -p` (instructor dry runs; slow, no exact token counts)
   codex-cli  - local `codex exec` (instructor dry runs; slow, no exact token counts)
   stub       - deterministic fake used by tests/test_offline.py
@@ -20,6 +20,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -171,11 +172,46 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    mode = os.getenv("OPENAI_API_MODE", "chat_completions").strip().lower()
+    if mode not in {"chat_completions", "responses"}:
+        raise ValueError("OPENAI_API_MODE must be chat_completions or responses")
+    base_url = os.getenv("OPENAI_BASE_URL") or None
+    endpoint = urllib.parse.urlparse(base_url or "")
+    local_ollama = endpoint.hostname in {"localhost", "127.0.0.1", "::1"} and endpoint.port == 11434
+    # Never send a saved cloud key to local Ollama: it only needs a placeholder.
+    # chat() already handles retries; do not multiply them inside the SDK.
+    client = OpenAI(base_url=base_url, api_key="ollama" if local_ollama else None,
+                    timeout=120.0, max_retries=0)
+    if mode == "responses":
+        options = {}
+        effort = os.getenv("OPENAI_REASONING_EFFORT", "").strip()
+        if effort:
+            options["reasoning"] = {"effort": effort}
+        # Streaming also works with gateways that require SSE. No tools or web search:
+        # only the lab's retrieved context may augment the answer.
+        with client.responses.stream(
+            model=model, instructions=system, input=prompt, store=False,
+            max_output_tokens=max(max_tokens, THINKING_FLOOR), **options,
+        ) as stream:
+            resp = stream.get_final_response()
+        if resp.status != "completed":
+            raise RuntimeError("Responses request did not complete; check the provider "
+                               "and LLM_MIN_MAX_TOKENS if the output was truncated")
+        text = resp.output_text
+        if not text.strip():
+            raise RuntimeError("Responses provider returned no text")
+        if resp.usage is None:
+            raise RuntimeError("Responses provider returned no token usage; "
+                               "benchmark accounting requires it")
+        return text, resp.usage.input_tokens, resp.usage.output_tokens
+
+    # Ollama 0.13.1 ignores max_completion_tokens; keep its output cap effective.
+    # Leave the newer parameter unchanged for other OpenAI-compatible providers.
+    limit = {"max_tokens" if local_ollama else "max_completion_tokens": max_tokens}
     resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        **limit)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -231,7 +267,16 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    cache_model = f"{provider}:{model}"
+    if provider == "openai":
+        # A model alias can point at different servers or API modes. Never reuse an
+        # answer from a different connection, and never put credentials in a cache key.
+        cache_model = json.dumps([
+            provider, model, (os.getenv("OPENAI_BASE_URL") or "").rstrip("/"),
+            os.getenv("OPENAI_API_MODE", "chat_completions").strip().lower(),
+            os.getenv("OPENAI_REASONING_EFFORT", "").strip(), THINKING_FLOOR,
+        ])
+    key = _cache_key(cache_model, system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
